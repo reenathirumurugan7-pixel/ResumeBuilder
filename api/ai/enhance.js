@@ -2,39 +2,20 @@ import { extractBearerToken, verifyFirebaseIdToken } from '../_lib/firebaseToken
 import { applyCors } from '../_lib/cors.js'
 import { consumeRateLimit } from '../_lib/rateLimit.js'
 import { readJsonBody } from '../_lib/body.js'
-
-const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/models'
-
-// Keep this in sync with GEMINI_MODEL in .env / .env.example.
-//
-// Chosen by testing the exact payloads this file sends (thinkingConfig
-// thinkingBudget:0 below, and the responseMimeType:application/json shape that
-// parse.js sends) against the API key for this project:
-//   gemini-3.5-flash        passed every call, ~1.5-1.7s
-//   gemini-3.6-flash        intermittent 503 "high demand" on the parse payload
-//   gemini-3.8-flash        intermittent 503 on the parse payload
-//   gemini-3.5-flash-lite   HTTP 400: rejects the thinkingBudget:0 config
-//   gemini-3-flash-preview  works, but is a preview id that can be retired
-//   gemini-2.5-flash(-lite) HTTP 404 "no longer available to new users"
-// 3.5-flash is the only non-preview model that answered both payload shapes on
-// every attempt, so it is the default. GEMINI_MODEL still overrides it.
-const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash'
+import {
+  createRequestId,
+  generateGeminiContent,
+  getGeminiConfig,
+  sendGeminiError,
+} from '../_lib/gemini.js'
 
 const MAX_TEXT_LENGTH = 5000
-const REQUEST_TIMEOUT_MS = 25000
-// Resume sections are short, so there is no reason to spend the budget on
-// reasoning. Thinking is disabled explicitly and the output budget is generous
-// enough that the visible text is never truncated (at 500 the model's own
-// thinking consumed the whole allowance and returned partial sentences).
-const MAX_OUTPUT_TOKENS = 1024
+const REQUEST_TIMEOUT_MS = 24000
+const ATTEMPT_TIMEOUT_MS = 9000
+const MAX_OUTPUT_TOKENS = 2048
+const MAX_OUTPUT_TOKENS_LIMIT = 4096
 const RATE_LIMIT = 20
 const RATE_WINDOW_MS = 60 * 1000
-
-function getGeminiConfig() {
-  const apiKey = process.env.GEMINI_API_KEY
-  const model = (process.env.GEMINI_MODEL || '').trim() || DEFAULT_GEMINI_MODEL
-  return { apiKey, model, baseUrl: `${GEMINI_API_URL}/${model}:generateContent` }
-}
 
 const SYSTEM_PROMPTS = {
   objective:
@@ -56,6 +37,8 @@ const TYPE_LABELS = {
 
 export default async function handler(req, res) {
   applyCors(req, res);
+  const requestId = createRequestId();
+  res.setHeader('X-Request-Id', requestId);
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -99,12 +82,14 @@ export default async function handler(req, res) {
     });
   }
 
-  const { apiKey, model, baseUrl } = getGeminiConfig();
+  const config = getGeminiConfig();
 
-  if (!apiKey) {
+  if (!config.apiKey) {
     return res.status(500).json({
       success: false,
       error: 'AI service is not configured. GEMINI_API_KEY is missing.',
+      code: 'ai_not_configured',
+      requestId,
     });
   }
 
@@ -138,105 +123,25 @@ export default async function handler(req, res) {
   const prompt = `${systemPrompt}\n\nOriginal ${typeLabel}:\n${text.trim()}\n\nEnhanced ${typeLabel}:`;
 
   try {
-    const response = await fetch(`${baseUrl}?key=${apiKey}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.3,
-          maxOutputTokens: MAX_OUTPUT_TOKENS,
-          topP: 0.8,
-          topK: 40,
-          thinkingConfig: { thinkingBudget: 0 },
-        },
-      }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    const { text: result } = await generateGeminiContent({
+      config,
+      prompt,
+      operation: 'enhance',
+      requestId,
+      generationConfig: {
+        temperature: 0.3,
+        maxOutputTokens: MAX_OUTPUT_TOKENS,
+        topP: 0.8,
+        topK: 40,
+      },
+      timeoutMs: REQUEST_TIMEOUT_MS,
+      attemptTimeoutMs: ATTEMPT_TIMEOUT_MS,
+      maxAttempts: 3,
+      maxOutputTokensLimit: MAX_OUTPUT_TOKENS_LIMIT,
     });
 
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      const errMessage = errorData?.error?.message || response.statusText;
-
-      if (response.status === 429) {
-        return res.status(429).json({
-          success: false,
-          error: 'Rate limit exceeded. Please try again in a few moments.',
-        });
-      }
-      if (response.status === 400) {
-        return res.status(400).json({
-          success: false,
-          error: 'Invalid request to AI service.',
-        });
-      }
-      if (response.status === 403) {
-        return res.status(403).json({
-          success: false,
-          error: 'API key is invalid or does not have permission.',
-        });
-      }
-      if (response.status === 404) {
-        // Gemini returns 404 when the model id itself is gone or retired for
-        // this key. Surfaced separately so the fix (update GEMINI_MODEL) is
-        // obvious instead of looking like a transient outage.
-        return res.status(500).json({
-          success: false,
-          error: `The configured AI model "${model}" is not available for this API key. Update GEMINI_MODEL in the server environment.`,
-        });
-      }
-      if (response.status === 503) {
-        return res.status(503).json({
-          success: false,
-          error: 'The AI service is busy right now. Please try again in a minute.',
-        });
-      }
-
-      return res.status(502).json({
-        success: false,
-        error: `AI service error: ${errMessage}`,
-      });
-    }
-
-    const data = await response.json();
-    const candidate = data.candidates && data.candidates[0];
-
-    if (!candidate || !candidate.content || !candidate.content.parts || !candidate.content.parts.length) {
-      return res.status(502).json({
-        success: false,
-        error: 'AI returned an empty response. The content may have been filtered.',
-      });
-    }
-
-    const result = candidate.content.parts
-      .map((p) => p.text)
-      .join('')
-      .trim();
-
-    if (!result) {
-      return res.status(502).json({
-        success: false,
-        error: 'AI returned an empty response.',
-      });
-    }
-
-    return res.status(200).json({ success: true, result });
+    return res.status(200).json({ success: true, result, requestId });
   } catch (err) {
-    if (err.name === 'TimeoutError' || err.name === 'AbortError' || err.code === 'ETIMEDOUT') {
-      return res.status(504).json({
-        success: false,
-        error: 'AI service request timed out.',
-      });
-    }
-    if (err.cause?.code === 'ENOTFOUND' || err.cause?.code === 'ECONNREFUSED') {
-      return res.status(502).json({
-        success: false,
-        error: 'Could not connect to AI service.',
-      });
-    }
-    return res.status(500).json({
-      success: false,
-      error: 'Internal server error while calling AI service.',
-    });
+    return sendGeminiError(res, err, { requestId });
   }
 }

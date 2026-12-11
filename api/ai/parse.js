@@ -2,28 +2,19 @@ import { extractBearerToken, verifyFirebaseIdToken } from '../_lib/firebaseToken
 import { applyCors } from '../_lib/cors.js'
 import { consumeRateLimit } from '../_lib/rateLimit.js'
 import { readJsonBody } from '../_lib/body.js'
-
-// Structured resume parsing. This is deliberately a separate endpoint from
-// /api/ai/enhance: it takes the raw text of an uploaded PDF/DOCX, asks Gemini
-// for a schema-shaped JSON resume, and re-validates that answer here before it
-// is allowed anywhere near the client. Nothing in enhance.js is touched.
-//
-// The Gemini key never leaves this file, the caller must present a valid
-// Firebase ID token, and the request is rate limited on its own bucket so a
-// parsing loop cannot starve the enhancement endpoint's budget.
-
-const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/models'
-
-// Keep in sync with GEMINI_MODEL in .env / .env.example.
-// gemini-3.5-flash was verified against the responseMimeType:application/json
-// payload below; see enhance.js for the full model comparison and why the
-// flash-lite and 3.6/3.8 variants are not used.
-const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash'
+import {
+  createRequestId,
+  generateGeminiContent,
+  getGeminiConfig,
+  sendGeminiError,
+} from '../_lib/gemini.js'
 
 const MIN_TEXT_LENGTH = 40
 const MAX_TEXT_LENGTH = 20000
-const MAX_OUTPUT_TOKENS = 4096
-const REQUEST_TIMEOUT_MS = 30000
+const MAX_OUTPUT_TOKENS = 8192
+const MAX_OUTPUT_TOKENS_LIMIT = 16384
+const REQUEST_TIMEOUT_MS = 36000
+const ATTEMPT_TIMEOUT_MS = 14000
 const RATE_LIMIT = 10
 const RATE_WINDOW_MS = 60 * 1000
 
@@ -94,26 +85,6 @@ const SYSTEM_PROMPT = [
   '- Put internships in the internship list and paid roles in workExperience.',
   '- Keep descriptions as plain text; collapse line breaks into spaces.',
 ].join('\n')
-
-function getGeminiConfig() {
-  const apiKey = process.env.GEMINI_API_KEY
-  const model = (process.env.GEMINI_MODEL || '').trim() || DEFAULT_GEMINI_MODEL
-  return { apiKey, model, baseUrl: `${GEMINI_API_URL}/${model}:generateContent` }
-}
-
-// Model output arrives as text, sometimes wrapped in a ```json fence.
-function parseModelJson(raw) {
-  const trimmed = String(raw || '').trim()
-  const withoutFence = trimmed.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim()
-  const start = withoutFence.indexOf('{')
-  const end = withoutFence.lastIndexOf('}')
-  if (start === -1 || end === -1 || end <= start) return null
-  try {
-    return JSON.parse(withoutFence.slice(start, end + 1))
-  } catch {
-    return null
-  }
-}
 
 // Turns whatever the model produced into the exact resume schema. Every list
 // field is rebuilt from scratch, so a string where an array belongs can never
@@ -225,6 +196,8 @@ function sanitizeParsedResume(raw, resumeType) {
 
 export default async function handler(req, res) {
   applyCors(req, res)
+  const requestId = createRequestId()
+  res.setHeader('X-Request-Id', requestId)
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end()
@@ -261,11 +234,13 @@ export default async function handler(req, res) {
     })
   }
 
-  const { apiKey, model, baseUrl } = getGeminiConfig()
-  if (!apiKey) {
+  const config = getGeminiConfig()
+  if (!config.apiKey) {
     return res.status(500).json({
       success: false,
       error: 'AI parsing is not configured. GEMINI_API_KEY is missing.',
+      code: 'ai_not_configured',
+      requestId,
     })
   }
 
@@ -298,72 +273,39 @@ export default async function handler(req, res) {
 
   const prompt = `${SYSTEM_PROMPT}\n\nThe candidate is treated as a "${type}" resume.\n\nResume text:\n${resumeText.trim()}`
 
-  let rawResult
+  let parsed
   try {
-    const response = await fetch(`${baseUrl}?key=${apiKey}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.1,
-          maxOutputTokens: MAX_OUTPUT_TOKENS,
-          topP: 0.8,
-          responseMimeType: 'application/json',
-        },
-      }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    const result = await generateGeminiContent({
+      config,
+      prompt,
+      operation: 'parse',
+      requestId,
+      responseType: 'json',
+      generationConfig: {
+        temperature: 0.1,
+        maxOutputTokens: MAX_OUTPUT_TOKENS,
+        topP: 0.8,
+        responseMimeType: 'application/json',
+      },
+      timeoutMs: REQUEST_TIMEOUT_MS,
+      attemptTimeoutMs: ATTEMPT_TIMEOUT_MS,
+      maxAttempts: 3,
+      maxOutputTokensLimit: MAX_OUTPUT_TOKENS_LIMIT,
     })
-
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}))
-      if (response.status === 429) {
-        return res.status(429).json({ success: false, error: 'Rate limit exceeded. Please try again in a few moments.' })
-      }
-      if (response.status === 403) {
-        return res.status(403).json({ success: false, error: 'API key is invalid or does not have permission.' })
-      }
-      if (response.status === 404) {
-        return res.status(500).json({
-          success: false,
-          error: `The configured AI model "${model}" is not available for this API key. Update GEMINI_MODEL in the server environment.`,
-        })
-      }
-      if (response.status === 503) {
-        return res.status(503).json({ success: false, error: 'The AI service is busy right now. Please try again in a minute.' })
-      }
-      return res.status(502).json({
-        success: false,
-        error: `AI service error: ${(errorData && errorData.error && errorData.error.message) || response.statusText}`,
-      })
-    }
-
-    const data = await response.json()
-    const candidate = data.candidates && data.candidates[0]
-    const parts = candidate && candidate.content && candidate.content.parts
-    if (!parts || !parts.length) {
-      return res.status(502).json({ success: false, error: 'AI returned an empty response. The content may have been filtered.' })
-    }
-    rawResult = parts.map((part) => part.text).join('').trim()
+    parsed = result.data
   } catch (err) {
-    if (err.name === 'TimeoutError' || err.name === 'AbortError' || err.code === 'ETIMEDOUT') {
-      return res.status(504).json({ success: false, error: 'AI parsing request timed out.' })
-    }
-    if (err.cause && (err.cause.code === 'ENOTFOUND' || err.cause.code === 'ECONNREFUSED')) {
-      return res.status(502).json({ success: false, error: 'Could not connect to AI service.' })
-    }
-    return res.status(500).json({ success: false, error: 'Internal server error while calling AI service.' })
-  }
-
-  const parsed = parseModelJson(rawResult)
-  if (!parsed) {
-    return res.status(502).json({ success: false, error: 'AI did not return usable JSON for this resume.' })
+    return sendGeminiError(res, err, { requestId })
   }
 
   const formData = sanitizeParsedResume(parsed, type)
   if (!formData) {
-    return res.status(502).json({ success: false, error: 'AI returned a resume with no recognisable content.' })
+    return res.status(502).json({
+      success: false,
+      error: 'AI returned a resume with no recognisable content.',
+      code: 'ai_empty_resume',
+      requestId,
+    })
   }
 
-  return res.status(200).json({ success: true, formData })
+  return res.status(200).json({ success: true, formData, requestId })
 }

@@ -41,6 +41,7 @@ import {
 } from '../utils/resumeFileParser'
 import { parseResumeTextToFormData, hasSubstantialResumeText } from '../utils/resumeTextParser'
 import { normalizeImportedFormData, findWeakResumeReason, ResumeImportError } from '../utils/resumeFormShape'
+import { describeAiError } from '../utils/aiErrorMessages'
 import { resolveConfig } from '../config/customize'
 import './EnhanceResume.css'
 
@@ -263,43 +264,6 @@ function chooseImportSource(offline, ai) {
     usedAI: true,
     warning: wrongName ? 'The AI answer looks incomplete: check the name and contact details before saving.' : '',
   }
-}
-
-// Turns a failed AI request into a short, specific message. The category is
-// derived from the error code enhanceWithAI() sets plus the HTTP status, so a
-// sign-in problem is never reported as a generic failure.
-function describeAiError(err) {
-  const code = (err && err.code) || ''
-  const status = err && err.status
-  const message = (err && err.message) || 'Please try again.'
-  // Titles are keyed to what /api/ai/enhance actually returns: 401 for a bad
-  // session, 429 for the rate limiter (and Gemini's own limit), 504 for its
-  // timeout, and 500/502/503 for a missing key, a retired model, an empty or
-  // filtered completion and upstream failures. Those already carry an
-  // explanatory message from the server, so the title stays general and the
-  // message is passed through untouched.
-  if (code === 'auth-required') {
-    return { title: 'Sign-in required', message, mode: 'info' }
-  }
-  if (code === 'timeout' || code === 'network') {
-    return { title: 'Connection problem', message, mode: 'error' }
-  }
-  if (code === 'bad-response') {
-    return { title: 'Unusable AI response', message, mode: 'error' }
-  }
-  if (code === 'not-configured') {
-    return { title: 'AI not configured', message, mode: 'error' }
-  }
-  if (status === 429) {
-    return { title: 'Rate limit reached', message, mode: 'error' }
-  }
-  if (status === 504) {
-    return { title: 'AI request timed out', message, mode: 'error' }
-  }
-  if (status === 400 || status === 403 || status === 404 || status === 500 || status === 502 || status === 503) {
-    return { title: 'AI service problem', message, mode: 'error' }
-  }
-  return { title: 'AI request failed', message, mode: 'error' }
 }
 
 // Maps a failed save onto something the user can act on. The Firebase code and

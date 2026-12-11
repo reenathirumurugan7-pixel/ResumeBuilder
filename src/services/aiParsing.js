@@ -1,5 +1,6 @@
 import { getAuthInstance, firebaseConfigured } from '../firebase'
 import { normalizeImportedFormData, ResumeImportError } from '../utils/resumeFormShape'
+import { defaultHttpErrorMessage } from '../utils/aiErrorMessages'
 
 // Optional AI step of the resume import. The file is read and parsed in the
 // browser by utils/resumeFileParser.js; this sends only the extracted text to
@@ -90,8 +91,8 @@ export async function parseResumeWithAI(text, resumeType = 'fresher') {
       throw parseError('Your session expired. Please sign in again.', 'auth-required', null, 401)
     }
     throw parseError(
-      (body && body.error) || `AI parsing failed (${response.status}).`,
-      'request-failed',
+      (body && body.error) || defaultHttpErrorMessage(response.status),
+      (body && body.code) || 'request-failed',
       null,
       response.status,
     )

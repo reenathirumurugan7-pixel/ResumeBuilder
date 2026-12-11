@@ -24,6 +24,7 @@ import {
 } from '../services/jobMatch'
 import { analyzeSkillGapWithAI } from '../services/aiSkillGap'
 import { calculateAtsScore } from '../services/atsScore'
+import { describeAiError } from '../utils/aiErrorMessages'
 import { getUserResumesFromFirestore } from '../utils/resumeStorage'
 import { resumeTitle, resumeTypeOf, isPublicResume, lastUpdatedAt } from '../utils/resumeMetrics'
 import { useAuth } from '../context/AuthContext'
@@ -280,12 +281,7 @@ function JobMatcher() {
       const analysis = await analyzeSkillGapWithAI(jobDescription, result)
       setAiAnalysis(analysis)
     } catch (err) {
-      // The deterministic report is already on screen, so a Gemini failure is
-      // reported in its own panel and never blanks the page.
-      setAiError(
-        err?.message ||
-          'AI analysis is temporarily unavailable. Your basic job match analysis is still available.',
-      )
+      setAiError(describeAiError(err, 'AI analysis is temporarily unavailable'))
     } finally {
       setAiPending(false)
     }
@@ -740,9 +736,9 @@ function JobMatcher() {
                     <div className="jm-ai-error" role="alert">
                       <CircleAlert size={16} />
                       <div>
-                        <strong>AI analysis is temporarily unavailable.</strong>
+                        <strong>{aiError.title}</strong>
                         <p>
-                          {aiError} Your basic job match analysis above is still available and accurate.
+                          {aiError.message} Your basic job match analysis above is still available and accurate.
                         </p>
                         <button
                           type="button"

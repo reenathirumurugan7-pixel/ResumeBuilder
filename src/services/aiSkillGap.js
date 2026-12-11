@@ -1,5 +1,6 @@
 import { getAuthInstance, firebaseConfigured } from '../firebase'
 import { buildSkillGapPayload, MAX_JOB_DESCRIPTION_LENGTH } from './jobMatch'
+import { defaultHttpErrorMessage } from '../utils/aiErrorMessages'
 
 // Client for the Job Matcher's AI skill-gap step. Same /api/ai architecture as
 // services/aiEnhancement.js and services/aiParsing.js: a relative URL, a Firebase
@@ -155,14 +156,14 @@ export async function analyzeSkillGapWithAI(jobDescription, analysis) {
     if (response.status === 429) {
       throw gapError(
         (body && body.error) || 'Too many AI analyses. Please wait a moment and try again.',
-        'request-failed',
+        (body && body.code) || 'request-failed',
         null,
         429,
       )
     }
     throw gapError(
-      (body && body.error) || `AI analysis failed (${response.status}).`,
-      'request-failed',
+      (body && body.error) || defaultHttpErrorMessage(response.status),
+      (body && body.code) || 'request-failed',
       null,
       response.status,
     )
